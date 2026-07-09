@@ -141,3 +141,6 @@ This project is already configured for Vercel via [vercel.json](vercel.json).
 - If the server fails to start, confirm that all required environment variables are present.
 - If bookings fail, verify your SimplyBook credentials and that the selected event/unit/date/time are valid.
 - If Mollie payments do not complete, check your webhook URL and payment configuration in the Mollie dashboard.
+
+## Note
+You need to call the actual simplebook production API for deployment
