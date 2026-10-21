@@ -11,7 +11,7 @@ const API_KEY = process.env.SIMPLYBOOK_API_KEY;
 const SECRET_KEY = process.env.SIMPLYBOOK_API_SECRET;
 const MOLLIE_API_KEY = process.env.MOLLIE_API_KEY;
 
-const BASE_URL = 'https://mh-consultation-booking.vercel.app';
+const BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://mh-consultation-booking-olive.vercel.app').replace(/\/$/, '');
 
 const mollieClient = createMollieClient({ apiKey: MOLLIE_API_KEY });
 
@@ -109,10 +109,12 @@ router.post('/book', async (req, res) => {
 couponCode = typeof couponCode === 'string'
   ? couponCode.trim()
   : '';
-  console.log(
-  'SimplyBook Booking Result:',
-  JSON.stringify(bookingResult)
-);
+  if (couponCode) {
+    return res.status(422).json({
+      success: false,
+      error: 'Coupon checkout is not yet enabled. No booking or payment was created.'
+    });
+  }
 
         console.log('Raw Payload Received:', { eventId, serviceTitle, additionalFields });
 
@@ -136,9 +138,10 @@ couponCode = typeof couponCode === 'string'
 
         const rawPrice = String(servicePrice || '').replace(/[^0-9.]/g, '').trim();
         const parsedPrice = parseFloat(rawPrice);
-        const paymentAmount = (!isNaN(parsedPrice) && parsedPrice > 0)
-            ? parsedPrice.toFixed(2)
-            : '49.00';
+        if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+            return res.status(400).json({ success: false, error: 'Invalid service price' });
+        }
+        const paymentAmount = parsedPrice.toFixed(2);
 
         console.log(`[Pricing] Received servicePrice: "${servicePrice}" → using: ${paymentAmount}`);
 
