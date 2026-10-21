@@ -70,11 +70,49 @@ const resolveCountryField = (fields) => {
     };
 };
 
+async function applyCouponToInvoice(invoiceId, code, adminToken) {
+  if (!invoiceId || !code || !adminToken) {
+    throw new Error('Missing coupon application data');
+  }
+
+  const response = await axios.put(
+    `https://user-api-v2.simplybook.me/admin/invoices/${encodeURIComponent(invoiceId)}/apply-promo-code`,
+    { code: code.trim() },
+    {
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Company-Login': COMPANY_LOGIN,
+        'X-Token': adminToken
+      }
+    }
+  );
+
+  return response.data;
+}
+
 router.post('/book', async (req, res) => {
     try {
         console.log('VERSION 8.0 (Dynamic Pricing) IS LIVE');
 
-        let { eventId, serviceTitle, servicePrice, unitId, date, time, clientData, additionalFields } = req.body;
+       let {
+  eventId,
+  serviceTitle,
+  servicePrice,
+  unitId,
+  date,
+  time,
+  clientData,
+  additionalFields,
+  couponCode
+} = req.body;
+
+couponCode = typeof couponCode === 'string'
+  ? couponCode.trim()
+  : '';
+  console.log(
+  'SimplyBook Booking Result:',
+  JSON.stringify(bookingResult)
+);
 
         console.log('Raw Payload Received:', { eventId, serviceTitle, additionalFields });
 
