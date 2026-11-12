@@ -14,7 +14,53 @@ const MOLLIE_API_KEY = process.env.MOLLIE_API_KEY;
 const BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://mh-consultation-booking-olive.vercel.app').replace(/\/$/, '');
 
 const mollieClient = createMollieClient({ apiKey: MOLLIE_API_KEY });
+router.get('/mollie-methods-check', async (req, res) => {
+    try {
+        const response = await axios.get(
+            'https://api.mollie.com/v2/methods',
+            {
+                headers: {
+                    Authorization: `Bearer ${MOLLIE_API_KEY}`
+                },
+                params: {
+                    'amount[currency]': 'EUR',
+                    'amount[value]': '49.00'
+                },
+                timeout: 10000
+            }
+        );
 
+        const methods = response.data._embedded?.methods || [];
+
+        return res.json({
+            success: true,
+            mode: MOLLIE_API_KEY?.startsWith('live_')
+                ? 'live'
+                : 'test',
+            amount: '49.00',
+            currency: 'EUR',
+            totalMethods: methods.length,
+            methods: methods.map(method => ({
+                id: method.id,
+                description: method.description,
+                status: method.status
+            }))
+        });
+
+    } catch (error) {
+        console.error('Mollie methods error:', {
+            status: error.response?.status,
+            data: error.response?.data
+        });
+
+        return res.status(500).json({
+            success: false,
+            error: 'Unable to retrieve Mollie payment methods',
+            status: error.response?.status,
+            details: error.response?.data?.detail
+        });
+    }
+});
 const throwIfRpcError = (data, label) =>
     data.error
         ? (() => { throw new Error(`${label}: ${data.error.message}`); })()
