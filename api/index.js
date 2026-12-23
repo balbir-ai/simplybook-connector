@@ -1,34 +1,62 @@
-// index.js
 require('dotenv').config();
 const express = require('express');
-const bodyParser = require('body-parser');
 const cors = require('cors');
-const simplyBookRouter = require('./simplybook-rpc.router');
+const { shopify, verifyAppProxy, isShopifyConfigured } = require('./shopify');
+const { bookingRouter, stripeWebhookHandler } = require('./simplybook-rpc.router');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = parseInt(process.env.PORT || '3000', 10);
 
-// --- CRITICAL CORS FIX ---
-// This allows your Shopify store (and localhost) to talk to the backend
+// Stripe webhook must receive raw body before express.json() parses it
+app.post(
+    '/api/webhook/stripe',
+    express.raw({ type: 'application/json' }),
+    stripeWebhookHandler
+);
+
+// Shopify webhooks (before express.json())
+app.post(
+    shopify.config.webhooks.path,
+    shopify.processWebhooks({ webhookHandlers: {} })
+);
+
 app.use(cors({
-    origin: '*', 
-    methods: ['GET', 'POST', 'OPTIONS'], 
+    origin: '*',
+    methods: ['GET', 'POST', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept'],
     credentials: true
 }));
 
-// Handle preflight requests explicitly
-app.options('*', cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 
-app.use(bodyParser.json());
-app.use(bodyParser.urlencoded({ extended: true }));
+// Shopify OAuth routes
+app.get(shopify.config.auth.path, shopify.auth.begin());
+app.get(
+    shopify.config.auth.callbackPath,
+    shopify.auth.callback(),
+    shopify.redirectToShopifyOrAppRoot()
+);
 
-app.use('/api', simplyBookRouter);
+// Shopify App Proxy routes (https://<shop>.myshopify.com/apps/booking/* -> /proxy/*)
+app.use('/proxy', verifyAppProxy, bookingRouter);
+
+// Direct API routes (for PayPal capture/webhooks and direct backend calls)
+app.use('/api', bookingRouter);
 
 app.get('/', (req, res) => {
-    res.send('SimplyBook API Service Running');
+    res.json({
+        status: 'ok',
+        service: 'MH Consultation Booking Shopify Custom App',
+        shopifyConfigured: isShopifyConfigured,
+        appProxyPrefix: '/apps/booking'
+    });
 });
 
-app.listen(PORT, () => {
-    console.log(`Server running on port ${PORT}`);
-});
+if (require.main === module) {
+    app.listen(PORT, () => {
+        console.log(`Shopify Custom App server running on port ${PORT}`);
+    });
+}
+
+module.exports = app;

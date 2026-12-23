@@ -1,0 +1,26 @@
+# Learn more about configuring your app at https://shopify.dev/docs/apps/tools/cli/configuration
+
+client_id = "YOUR_SHOPIFY_API_KEY"
+name = "mh-consultation-booking"
+application_url = "https://mh-consultation-booking-olive.vercel.app"
+embedded = false
+
+[build]
+automatically_update_urls_on_dev = true
+include_config_on_deploy = true
+
+[webhooks]
+api_version = "2025-01"
+
+[access_scopes]
+scopes = "write_app_proxy"
+
+[auth]
+redirect_urls = [
+  "https://mh-consultation-booking-olive.vercel.app/api/auth/callback"
+]
+
+[app_proxy]
+url = "https://mh-consultation-booking-olive.vercel.app/proxy"
+prefix = "apps"
+subpath = "booking"

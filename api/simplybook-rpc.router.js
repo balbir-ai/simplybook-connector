@@ -1,7 +1,13 @@
 const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
-const { createMollieClient } = require('@mollie/api-client');
+const {
+    createStripeCheckoutSession,
+    constructStripeWebhookEvent,
+    createPayPalOrder,
+    capturePayPalOrder,
+    verifyPayPalWebhook
+} = require('./payments');
 
 const router = express.Router();
 
@@ -9,58 +15,33 @@ const SIMPLYBOOK_URL = 'https://user-api.simplybook.me';
 const COMPANY_LOGIN = process.env.SIMPLYBOOK_COMPANY_LOGIN;
 const API_KEY = process.env.SIMPLYBOOK_API_KEY;
 const SECRET_KEY = process.env.SIMPLYBOOK_API_SECRET;
-const MOLLIE_API_KEY = process.env.MOLLIE_API_KEY;
 
 const BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://mh-consultation-booking-olive.vercel.app').replace(/\/$/, '');
+const BOOKING_SUCCESS_URL = process.env.BOOKING_SUCCESS_URL || 'https://maharishi-ayurveda-de.myshopify.com/pages/booking-success';
+const BOOKING_CANCEL_URL = process.env.BOOKING_CANCEL_URL || 'https://maharishi-ayurveda-de.myshopify.com/pages/booking-cancel';
 
-const mollieClient = createMollieClient({ apiKey: MOLLIE_API_KEY });
-router.get('/mollie-methods-check', async (req, res) => {
-    try {
-        const response = await axios.get(
-            'https://api.mollie.com/v2/methods',
-            {
-                headers: {
-                    Authorization: `Bearer ${MOLLIE_API_KEY}`
-                },
-                params: {
-                    'amount[currency]': 'EUR',
-                    'amount[value]': '49.00'
-                },
-                timeout: 10000
+const processedPayments = new Set();
+
+router.get('/payment-methods-check', (req, res) => {
+    const stripeKey = process.env.STRIPE_SECRET_KEY || '';
+    const paypalId = process.env.PAYPAL_CLIENT_ID || '';
+    const paypalSecret = process.env.PAYPAL_CLIENT_SECRET || '';
+
+    return res.json({
+        success: true,
+        providers: {
+            stripe: {
+                configured: Boolean(stripeKey),
+                mode: stripeKey.startsWith('sk_live_') ? 'live' : 'test'
+            },
+            paypal: {
+                configured: Boolean(paypalId && paypalSecret),
+                mode: process.env.PAYPAL_MODE === 'live' ? 'live' : 'sandbox'
             }
-        );
-
-        const methods = response.data._embedded?.methods || [];
-
-        return res.json({
-            success: true,
-            mode: MOLLIE_API_KEY?.startsWith('live_')
-                ? 'live'
-                : 'test',
-            amount: '49.00',
-            currency: 'EUR',
-            totalMethods: methods.length,
-            methods: methods.map(method => ({
-                id: method.id,
-                description: method.description,
-                status: method.status
-            }))
-        });
-
-    } catch (error) {
-        console.error('Mollie methods error:', {
-            status: error.response?.status,
-            data: error.response?.data
-        });
-
-        return res.status(500).json({
-            success: false,
-            error: 'Unable to retrieve Mollie payment methods',
-            status: error.response?.status,
-            details: error.response?.data?.detail
-        });
-    }
+        }
+    });
 });
+
 const throwIfRpcError = (data, label) =>
     data.error
         ? (() => { throw new Error(`${label}: ${data.error.message}`); })()
@@ -90,7 +71,6 @@ async function callSimplyBook(method, params = [], optional = false) {
         });
 
         return throwIfRpcError(response.data, `API Error [${method}]`);
-
     } catch (error) {
         const logFn = optional ? console.warn : console.error;
         logFn(`SimplyBook Call Failed: ${error.message}`);
@@ -116,53 +96,71 @@ const resolveCountryField = (fields) => {
     };
 };
 
-async function applyCouponToInvoice(invoiceId, code, adminToken) {
-  if (!invoiceId || !code || !adminToken) {
-    throw new Error('Missing coupon application data');
-  }
-
-  const response = await axios.put(
-    `https://user-api-v2.simplybook.me/admin/invoices/${encodeURIComponent(invoiceId)}/apply-promo-code`,
-    { code: code.trim() },
-    {
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Company-Login': COMPANY_LOGIN,
-        'X-Token': adminToken
-      }
+async function confirmSimplyBookBooking(metadata, paymentKey) {
+    const { booking_id, booking_hash, client_email } = metadata || {};
+    if (!booking_id || !booking_hash) {
+        throw new Error('Missing booking_id or booking_hash in payment metadata');
     }
-  );
 
-  return response.data;
+    if (paymentKey && processedPayments.has(paymentKey)) {
+        console.log(`[Payment] ${paymentKey} already processed — skipping duplicate.`);
+        return false;
+    }
+
+    console.log(`[Payment] Confirming booking ${booking_id} (client: ${client_email || 'unknown'})`);
+    const sign = crypto
+        .createHash('md5')
+        .update(String(booking_id) + String(booking_hash) + String(SECRET_KEY || ''))
+        .digest('hex');
+
+    await callSimplyBook('confirmBooking', [booking_id, sign]);
+    if (paymentKey) {
+        processedPayments.add(paymentKey);
+    }
+    console.log(`[Payment] Booking ${booking_id} confirmed.`);
+    return true;
+}
+
+function parsePayPalCustomId(customId) {
+    if (!customId) return null;
+    try {
+        return JSON.parse(customId);
+    } catch (err) {
+        console.warn('[PayPal] Failed to parse custom_id JSON:', err.message);
+        return null;
+    }
 }
 
 router.post('/book', async (req, res) => {
     try {
-        console.log('VERSION 8.0 (Dynamic Pricing) IS LIVE');
+        let {
+            eventId,
+            serviceTitle,
+            servicePrice,
+            unitId,
+            date,
+            time,
+            clientData,
+            additionalFields,
+            couponCode,
+            paymentProvider = 'stripe'
+        } = req.body;
 
-       let {
-  eventId,
-  serviceTitle,
-  servicePrice,
-  unitId,
-  date,
-  time,
-  clientData,
-  additionalFields,
-  couponCode
-} = req.body;
+        const provider = String(paymentProvider).toLowerCase().trim();
+        if (provider !== 'stripe' && provider !== 'paypal') {
+            return res.status(400).json({
+                success: false,
+                error: 'Unsupported paymentProvider. Use "stripe" or "paypal".'
+            });
+        }
 
-couponCode = typeof couponCode === 'string'
-  ? couponCode.trim()
-  : '';
-  if (couponCode) {
-    return res.status(422).json({
-      success: false,
-      error: 'Coupon checkout is not yet enabled. No booking or payment was created.'
-    });
-  }
-
-        console.log('Raw Payload Received:', { eventId, serviceTitle, additionalFields });
+        couponCode = typeof couponCode === 'string' ? couponCode.trim() : '';
+        if (couponCode) {
+            return res.status(422).json({
+                success: false,
+                error: 'Coupon checkout is not yet enabled. No booking or payment was created.'
+            });
+        }
 
         additionalFields = resolveCountryField(parseAdditionalFields(additionalFields));
 
@@ -176,9 +174,6 @@ couponCode = typeof couponCode === 'string'
             1
         ]);
 
-        console.log('SimplyBook Booking Result:', JSON.stringify(bookingResult));
-
-        const webhookUrl = `${BASE_URL}/api/webhook/mollie`;
         const displayTitle = serviceTitle || 'Consultation';
         const bookingRef = bookingResult.code || bookingResult.id || 'Ref';
 
@@ -189,30 +184,133 @@ couponCode = typeof couponCode === 'string'
         }
         const paymentAmount = parsedPrice.toFixed(2);
 
-        console.log(`[Pricing] Received servicePrice: "${servicePrice}" → using: ${paymentAmount}`);
+        const payment = provider === 'paypal'
+            ? await createPayPalOrder({
+                amountValue: paymentAmount,
+                title: displayTitle,
+                bookingRef,
+                clientName: clientData?.name,
+                clientEmail: clientData?.email,
+                bookingId: bookingResult.id,
+                bookingHash: bookingResult.hash,
+                returnUrl: `${BASE_URL}/api/paypal/capture`,
+                cancelUrl: BOOKING_CANCEL_URL
+            })
+            : await createStripeCheckoutSession({
+                amountValue: paymentAmount,
+                title: displayTitle,
+                bookingRef,
+                clientName: clientData?.name,
+                clientEmail: clientData?.email,
+                bookingId: bookingResult.id,
+                bookingHash: bookingResult.hash,
+                successUrl: `${BOOKING_SUCCESS_URL}?session_id={CHECKOUT_SESSION_ID}`,
+                cancelUrl: BOOKING_CANCEL_URL
+            });
 
-        const payment = await mollieClient.payments.create({
-            amount: { value: paymentAmount, currency: 'EUR' },
-            description: `${displayTitle} - ${clientData.name} (#${bookingRef})`,
-            redirectUrl: `https://maharishi-ayurveda-de.myshopify.com/pages/booking-success`,
-            webhookUrl: webhookUrl,
-            metadata: {
-                booking_id: bookingResult.id,
-                booking_hash: bookingResult.hash,
-                client_email: clientData.email
-            }
-        });
-
-        res.json({
+        return res.json({
             success: true,
-            paymentUrl: payment.getCheckoutUrl()
+            ...payment
         });
-
     } catch (error) {
         console.error('Booking Error:', error.message);
-        res.status(500).json({ success: false, error: error.message });
+        return res.status(500).json({ success: false, error: error.message });
     }
 });
+
+async function handlePayPalCapture(req, res) {
+    try {
+        const orderId = req.query.token || req.query.orderId || req.body?.orderId;
+        if (!orderId) {
+            return res.status(400).json({ success: false, error: 'Missing PayPal orderId/token' });
+        }
+
+        const captureData = await capturePayPalOrder(orderId);
+        if (captureData.status !== 'COMPLETED') {
+            return res.status(400).json({
+                success: false,
+                error: `PayPal order not completed (status: ${captureData.status})`
+            });
+        }
+
+        const unit = captureData.purchase_units?.[0];
+        const capture = unit?.payments?.captures?.[0];
+        const customId = capture?.custom_id || unit?.custom_id;
+        const metadata = parsePayPalCustomId(customId);
+
+        if (metadata) {
+            await confirmSimplyBookBooking(metadata, `paypal:${capture?.id || orderId}`);
+        }
+
+        if (req.method === 'GET') {
+            return res.redirect(`${BOOKING_SUCCESS_URL}?paypal_order_id=${encodeURIComponent(orderId)}`);
+        }
+
+        return res.json({
+            success: true,
+            status: captureData.status,
+            orderId,
+            bookingId: metadata?.booking_id || null
+        });
+    } catch (error) {
+        console.error('[PayPal] Capture error:', error.response?.data || error.message);
+        return res.status(500).json({ success: false, error: error.message });
+    }
+}
+
+router.get('/paypal/capture', handlePayPalCapture);
+router.post('/paypal/capture', handlePayPalCapture);
+
+router.post('/webhook/paypal', async (req, res) => {
+    try {
+        const isValid = await verifyPayPalWebhook(req.headers, req.body);
+        if (!isValid) {
+            console.warn('[PayPal Webhook] Invalid signature');
+            return res.status(400).send('Invalid signature');
+        }
+
+        const event = req.body;
+        if (event.event_type === 'PAYMENT.CAPTURE.COMPLETED') {
+            const resource = event.resource || {};
+            const metadata = parsePayPalCustomId(resource.custom_id);
+            if (metadata) {
+                await confirmSimplyBookBooking(metadata, `paypal:${resource.id || event.id}`);
+            } else {
+                console.warn('[PayPal Webhook] PAYMENT.CAPTURE.COMPLETED missing custom_id metadata');
+            }
+        }
+
+        return res.status(200).json({ received: true });
+    } catch (error) {
+        console.error('[PayPal Webhook] Error:', error.message);
+        return res.status(500).send('Webhook processing failed');
+    }
+});
+
+async function stripeWebhookHandler(req, res) {
+    const signature = req.headers['stripe-signature'];
+    let event;
+
+    try {
+        event = constructStripeWebhookEvent(req.body, signature);
+    } catch (error) {
+        console.error('[Stripe Webhook] Signature verification failed:', error.message);
+        return res.status(400).send(`Webhook Error: ${error.message}`);
+    }
+
+    try {
+        if (event.type === 'checkout.session.completed') {
+            const session = event.data.object;
+            if (session.payment_status === 'paid') {
+                await confirmSimplyBookBooking(session.metadata, `stripe:${session.id}`);
+            }
+        }
+        return res.json({ received: true });
+    } catch (error) {
+        console.error('[Stripe Webhook] Processing error:', error.message);
+        return res.status(500).json({ error: error.message });
+    }
+}
 
 router.get('/services', async (req, res) => {
     try {
@@ -231,10 +329,6 @@ router.get('/services', async (req, res) => {
         locArray
             .filter((loc) => loc?.id)
             .forEach((loc) => { locationMap[String(loc.id)] = loc; });
-
-        console.log(locArray.length
-            ? `[Services] Loaded ${locArray.length} location(s) from SimplyBook.`
-            : '[Services] getLocationList not available or failed — locations will be empty.');
 
         const serviceEntries = Array.isArray(servicesData)
             ? servicesData.map((s, i) => [String(i), s])
@@ -379,48 +473,7 @@ router.get('/validate-promo', async (req, res) => {
     }
 });
 
-const processedPayments = new Set();
-
-router.post('/webhook/mollie', async (req, res) => {
-    res.send('OK');
-
-    try {
-        const paymentId = req.body.id;
-        const missingId = !paymentId;
-        const duplicate = !missingId && processedPayments.has(paymentId);
-
-        const processPaid = async () => {
-            const payment = await mollieClient.payments.get(paymentId);
-            console.log(`[Webhook] Payment status: ${payment.status}`);
-
-            const isPaid = payment.status === 'paid';
-
-            const confirm = async () => {
-                const { booking_id, booking_hash, client_email } = payment.metadata;
-                console.log(`[Webhook] Payment paid. Confirming booking: ${booking_id} (client: ${client_email})`);
-
-                const sign = crypto.createHash('md5').update(booking_id + booking_hash + SECRET_KEY).digest('hex');
-                console.log(`[Webhook] Computed sign for booking ${booking_id}: ${sign}`);
-
-                await callSimplyBook('confirmBooking', [booking_id, sign]);
-                processedPayments.add(paymentId);
-
-                console.log(`[Webhook] Booking ${booking_id} confirmed. SimplyBook will send email to ${client_email}.`);
-            };
-
-            return isPaid
-                ? confirm()
-                : console.log(`[Webhook] Payment ${paymentId} is not paid (status: ${payment.status}). No action taken.`);
-        };
-
-        return missingId
-            ? console.warn('[Webhook] Received request with no paymentId — ignoring.')
-            : duplicate
-                ? console.log(`[Webhook] Payment ${paymentId} already processed — skipping duplicate.`)
-                : processPaid();
-    } catch (error) {
-        console.error('[Webhook] Error processing Mollie webhook:', error.message);
-    }
-});
-
-module.exports = router;
+module.exports = {
+    bookingRouter: router,
+    stripeWebhookHandler
+};
